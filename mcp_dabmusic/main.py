@@ -31,6 +31,7 @@ from dataclasses import dataclass
 class AppContext:
   api_client: DabApiClient
   player: str
+  current_player_process: Optional[asyncio.subprocess.Process] = None
 
 
 # --- Argument Parsing ---
@@ -109,8 +110,33 @@ async def search(
   return results
 
 
+async def _stop_current_player(ctx: Context[None, AppContext]):
+  """Stop the currently running player process if any"""
+  app_context = ctx.request_context.lifespan_context
+  if app_context.current_player_process:
+    try:
+      await ctx.info("Stopping current playback...")
+      app_context.current_player_process.terminate()
+      try:
+        await asyncio.wait_for(app_context.current_player_process.wait(), timeout=3.0)
+      except asyncio.TimeoutError:
+        await ctx.info("Force killing player process...")
+        app_context.current_player_process.kill()
+        await app_context.current_player_process.wait()
+      app_context.current_player_process = None
+      await ctx.info("Playback stopped.")
+    except Exception as e:
+      await ctx.error(f"Error stopping player: {e}")
+      app_context.current_player_process = None
+
+
 async def _play_urls(ctx: Context[None, AppContext], urls: List[str]):
-  player = ctx.request_context.lifespan_context.player
+  app_context = ctx.request_context.lifespan_context
+  player = app_context.player
+  
+  # Stop any current playback before starting new one
+  await _stop_current_player(ctx)
+  
   m3u8_content = "#EXTM3U\n" + "\n".join(urls)
 
   with tempfile.NamedTemporaryFile(mode="w", suffix=".m3u8", delete=False) as f:
@@ -120,13 +146,17 @@ async def _play_urls(ctx: Context[None, AppContext], urls: List[str]):
   await ctx.info(f"Starting player '{player}' with playlist {playlist_file}")
   try:
     proc = await asyncio.create_subprocess_exec(player, playlist_file)
+    app_context.current_player_process = proc
     await proc.communicate()
-    if proc.returncode != 0:
+    if proc.returncode != 0 and proc.returncode != -15:  # -15 is SIGTERM (normal stop)
       await ctx.error(f"Player '{player}' exited with error code {proc.returncode}")
+    app_context.current_player_process = None
   except FileNotFoundError:
     await ctx.error(f"Player '{player}' not found. Please ensure it is in your PATH.")
+    app_context.current_player_process = None
   except Exception as e:
     await ctx.error(f"Failed to start player: {e}")
+    app_context.current_player_process = None
   finally:
     os.remove(playlist_file)
 
@@ -275,6 +305,12 @@ async def play_with_query(ctx: Context[None, AppContext], query: str):
         await ctx.error(f"Could not get stream URLs for any tracks by {best_result.name}")
     else:
       await ctx.error(f"Could not find tracks for artist {best_result.name}")
+
+
+@mcp.tool()
+async def stop(ctx: Context[None, AppContext]):
+  """Stop the currently playing music"""
+  await _stop_current_player(ctx)
 
 
 # --- Main Execution ---

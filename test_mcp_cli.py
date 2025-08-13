@@ -35,6 +35,32 @@ async def client():
               print("Content item:", content_item)
         else:
           print("No content in play result")
+        
+        # Wait a bit then test stop functionality
+        print("\n--- Testing stop functionality ---")
+        await asyncio.sleep(2)  # Let the music start playing
+        
+        stop_result = await session.call_tool("stop", {})
+        print("Stop result:", stop_result)
+        
+        if stop_result.content:
+          for content_item in stop_result.content:
+            if hasattr(content_item, "text"):
+              print("Stop message:", content_item.text)
+        
+        # Test automatic switching by playing a different song
+        print("\n--- Testing automatic switching ---")
+        await asyncio.sleep(1)
+        
+        switch_result = await session.call_tool(
+          "play_with_query", {"query": "the beatles hey jude"}
+        )
+        print("Switch result:", switch_result)
+        
+        if switch_result.content:
+          for content_item in switch_result.content:
+            if hasattr(content_item, "text"):
+              print("Switch message:", content_item.text)
           
       except Exception as e:
         print(f"Error with play_with_query: {e}")
