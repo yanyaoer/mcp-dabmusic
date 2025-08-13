@@ -1,0 +1,17 @@
+[project]
+name = "mcp-dabmusic"
+version = "0.1.0"
+description = "MCP service for playing music from a DAB-like API, inspired by dabcli."
+authors = [{name = "Gemini", email = "gemini-support@google.com"}]
+license = "MIT"
+readme = "README.md"
+keywords = ["mcp", "music", "cli", "player"]
+requires-python = ">=3.10"
+dependencies = [
+  "mcp>=1.9.0",
+  "httpx",
+  "pydantic",
+]
+
+[project.scripts]
+mcp-dabmusic = "mcp_dabmusic.main:main"

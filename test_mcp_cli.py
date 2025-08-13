@@ -1,0 +1,71 @@
+import asyncio
+import os
+import json
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+async def client():
+  server_params = StdioServerParameters(
+    command="uv", args=["run", "mcp-dabmusic", "--player", "mpv"], env=os.environ
+  )
+  async with stdio_client(server_params) as (read, write):
+    async with ClientSession(read, write) as session:
+      await session.initialize()
+      tools = await session.list_tools()
+      print("Available tools:", [tool.name for tool in tools.tools])
+
+      # First, search for a track with a different query
+      print("\n--- Searching for tracks ---")
+      search_result = await session.call_tool(
+        "search",
+        {"query": os.environ.get("query", "coldplay - yellow"), "type": "track"},
+      )
+      print("Search result type:", type(search_result.content))
+      print("Search result:", search_result)
+
+      # Print any info messages
+      if hasattr(search_result, "meta") and search_result.meta:
+        print("Search result meta:", search_result.meta)
+
+      # Check if we have content
+      if search_result.content:
+        # For track search, we expect structuredContent with a 'result' field
+        if (
+          hasattr(search_result, "structuredContent")
+          and "result" in search_result.structuredContent
+        ):
+          track_results = search_result.structuredContent["result"]
+          print(f"Found {len(track_results)} tracks")
+          if track_results:
+            first_track = track_results[0]
+            print(
+              f"First track: {first_track['title']} by {first_track['artist']} (ID: {first_track['id']})"
+            )
+
+            # Try to play the first track
+            print(f"\n--- Attempting to play track: {first_track['title']} ---")
+            try:
+              play_result = await session.call_tool(
+                "play_song", {"track_id": first_track["id"]}
+              )
+              if play_result.content:
+                print(
+                  "Play result:",
+                  play_result.content[0].text
+                  if hasattr(play_result.content[0], "text")
+                  else "No text content",
+                )
+              else:
+                print("Play result: No content")
+            except Exception as e:
+              print(f"Error playing track: {e}")
+        else:
+          print("No structured content in track search result")
+      else:
+        print("No content in track search result")
+
+
+if __name__ == "__main__":
+  asyncio.run(client())

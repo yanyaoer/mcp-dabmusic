@@ -1,0 +1,166 @@
+import httpx
+from pydantic import BaseModel, Field
+from typing import List, Optional, Literal, Union, Dict, Any
+
+API_BASE_URL = "https://dab.yeet.su/api"
+
+# Pydantic Models based on the OpenAPI specification
+
+
+class Track(BaseModel):
+  id: str
+  title: str
+  artist: str
+  artist_id: Optional[str] = Field(None, alias="artistId")
+  album_title: Optional[str] = Field(None, alias="albumTitle")
+  album_cover: Optional[str] = Field(None, alias="albumCover")
+  album_id: Optional[str] = Field(None, alias="albumId")
+  duration: Optional[int] = None
+
+  # Add a type literal for discriminating the union
+  type: Literal["track"] = "track"
+
+
+class Album(BaseModel):
+  id: str
+  title: str
+  artist: str
+  cover: Optional[str] = None
+  track_count: Optional[int] = Field(None, alias="trackCount")
+  tracks: List[Track] = []
+
+  # Add a type literal for discriminating the union
+  type: Literal["album"] = "album"
+
+
+class Artist(BaseModel):
+  id: str
+  name: str
+  image: Optional[str] = None
+
+  # Add a type literal for discriminating the union
+  type: Literal["artist"] = "artist"
+
+
+# The actual response for /album/{id} is {"album": Album}
+class AlbumResponse(BaseModel):
+  album: Album
+
+
+# The search result is a mix of types
+SearchResultItem = Union[Track, Album, Artist]
+
+
+class SearchResponse(BaseModel):
+  results: List[SearchResultItem] = []
+
+
+class StreamInfo(BaseModel):
+  stream_url: str = Field(..., alias="url")
+
+
+class DabApiClient:
+  def __init__(self, base_url: str = API_BASE_URL, api_key: Optional[str] = None):
+    self.base_url = base_url
+    self.api_key = api_key
+    self.headers = {"User-Agent": "mcp-dabmusic/0.1.0"}
+    if api_key:
+      self.headers["Authorization"] = f"Bearer {api_key}"
+
+  async def search(
+    self, query: str, search_type: Literal["track", "album", "artist"]
+  ) -> SearchResponse:
+    endpoint = f"/search?q={query}&type={search_type}"
+    async with httpx.AsyncClient() as client:
+      try:
+        response = await client.get(f"{self.base_url}{endpoint}", headers=self.headers)
+        response.raise_for_status()
+        data = response.json()
+        
+        print(f"API response for {search_type} search: {len(data.get('tracks' if search_type == 'track' else 'albums' if search_type == 'album' else 'artists', []))} items")
+
+        # Process results based on search type
+        processed_results = []
+        
+        if search_type == "track":
+          # For track searches, the API returns a "tracks" array
+          for item in data.get("tracks", []):
+            item["type"] = "track"
+            # Convert all ID fields to strings
+            if "id" in item:
+              item["id"] = str(item["id"])
+            if "artistId" in item:
+              item["artist_id"] = str(item["artistId"])
+              del item["artistId"]  # Remove the original field
+            if "albumId" in item:
+              item["album_id"] = str(item["albumId"])
+              del item["albumId"]  # Remove the original field
+            if "albumTitle" in item:
+              item["album_title"] = item["albumTitle"]
+              del item["albumTitle"]  # Remove the original field
+            if "albumCover" in item:
+              item["album_cover"] = item["albumCover"]
+              del item["albumCover"]  # Remove the original field
+            if "trackCount" in item:
+              item["track_count"] = item["trackCount"]
+              del item["trackCount"]  # Remove the original field
+            processed_results.append(Track(**item))
+        elif search_type == "album":
+          # For album searches, process albums
+          for item in data.get("albums", []):
+            item["type"] = "album"
+            # Convert all ID fields to strings
+            if "id" in item:
+              item["id"] = str(item["id"])
+            if "artistId" in item:
+              item["artist_id"] = str(item["artistId"])
+              del item["artistId"]  # Remove the original field
+            if "trackCount" in item:
+              item["track_count"] = item["trackCount"]
+              del item["trackCount"]  # Remove the original field
+            processed_results.append(Album(**item))
+        elif search_type == "artist":
+          # For artist searches, process artists
+          for item in data.get("artists", []):
+            item["type"] = "artist"
+            # Convert all ID fields to strings
+            if "id" in item:
+              item["id"] = str(item["id"])
+            processed_results.append(Artist(**item))
+
+        print(f"Processed {len(processed_results)} {search_type}s")
+        return SearchResponse(results=processed_results)
+      except httpx.HTTPStatusError as e:
+        print(f"HTTP error occurred: {e}")
+        return SearchResponse()
+      except Exception as e:
+        print(f"An error occurred during search: {e}")
+        return SearchResponse()
+
+  async def get_album(self, album_id: str) -> Optional[Album]:
+    """Fetches an album and its tracks using the /album/{id} endpoint."""
+    endpoint = f"/album/{album_id}"
+    async with httpx.AsyncClient() as client:
+      try:
+        response = await client.get(f"{self.base_url}{endpoint}", headers=self.headers)
+        response.raise_for_status()
+        # The response is {"album": {...}}
+        album_data = response.json().get("album")
+        if album_data:
+          return Album(**album_data)
+        return None
+      except Exception as e:
+        print(f"An error occurred while fetching album {album_id}: {e}")
+        return None
+
+  async def get_stream_url(self, track_id: str) -> Optional[str]:
+    endpoint = f"/stream?trackId={track_id}"
+    async with httpx.AsyncClient() as client:
+      try:
+        response = await client.get(f"{self.base_url}{endpoint}", headers=self.headers)
+        response.raise_for_status()
+        data = response.json()
+        return StreamInfo(**data).stream_url
+      except Exception as e:
+        print(f"An error occurred while getting stream URL: {e}")
+        return None
