@@ -168,6 +168,115 @@ async def play_album(ctx: Context[None, AppContext], album_id: str):
   await _play_urls(ctx, urls)
 
 
+@mcp.tool()
+async def play_with_query(ctx: Context[None, AppContext], query: str):
+  """Intelligently search and play music based on a query. 
+  
+  Automatically detects whether the query is for:
+  - A specific track (plays the track)
+  - An album (plays the entire album)
+  - An artist (plays their top tracks)
+  
+  Args:
+    query: Natural language query like "coldplay yellow", "the beatles abbey road", or "taylor swift"
+  """
+  api_client = ctx.request_context.lifespan_context.api_client
+  
+  # Try to detect query type based on common patterns
+  query_lower = query.lower()
+  
+  # Keywords that suggest album search
+  album_keywords = ['album', 'lp', 'ep', 'soundtrack', 'ost']
+  # Keywords that suggest artist search  
+  artist_keywords = ['by', 'from', 'artist', 'band', 'singer']
+  
+  # Check if query contains album-specific keywords
+  is_album_query = any(keyword in query_lower for keyword in album_keywords)
+  # Check if query contains artist-specific keywords
+  is_artist_query = any(keyword in query_lower for keyword in artist_keywords)
+  
+  # Search strategy: try track first, then album, then artist
+  search_order = []
+  
+  if is_album_query:
+    search_order = ["album", "track", "artist"]
+  elif is_artist_query:
+    search_order = ["artist", "album", "track"]
+  else:
+    # Default: assume looking for a specific track first
+    search_order = ["track", "album", "artist"]
+  
+  await ctx.info(f"Searching for '{query}' with strategy: {' -> '.join(search_order)}")
+  
+  best_result = None
+  best_type = None
+  
+  # Try each search type in order
+  for search_type in search_order:
+    search_response = await api_client.search(query, search_type)
+    
+    if search_response.results:
+      best_result = search_response.results[0]  # Take first result
+      best_type = search_type
+      await ctx.info(f"Found {search_type}: {getattr(best_result, 'title', getattr(best_result, 'name', 'Unknown'))}")
+      break
+  
+  if not best_result:
+    await ctx.error(f"No results found for '{query}'")
+    return
+  
+  # Play based on what we found
+  if best_type == "track":
+    await ctx.info(f"Playing track: {best_result.title} by {best_result.artist}")
+    stream_url = await api_client.get_stream_url(best_result.id)
+    if stream_url:
+      await _play_urls(ctx, [stream_url])
+    else:
+      await ctx.error(f"Could not get stream URL for track {best_result.id}")
+      
+  elif best_type == "album":
+    await ctx.info(f"Playing album: {best_result.title} by {best_result.artist}")
+    album = await api_client.get_album(best_result.id)
+    if album and album.tracks:
+      urls = []
+      for track in album.tracks:
+        stream_url = await api_client.get_stream_url(track.id)
+        if stream_url:
+          urls.append(stream_url)
+      
+      if urls:
+        await ctx.info(f"Found {len(urls)} tracks in album. Starting playback.")
+        await _play_urls(ctx, urls)
+      else:
+        await ctx.error(f"Could not get stream URLs for album tracks")
+    else:
+      await ctx.error(f"Could not fetch album details for {best_result.id}")
+      
+  elif best_type == "artist":
+    await ctx.info(f"Playing top tracks for artist: {best_result.name}")
+    # Search for popular tracks by this artist
+    track_search = await api_client.search(best_result.name, "track")
+    
+    if track_search.results:
+      # Play up to 10 top tracks from this artist
+      urls = []
+      track_count = 0
+      for track in track_search.results[:10]:  # Limit to 10 tracks
+        if track.artist.lower() in best_result.name.lower() or best_result.name.lower() in track.artist.lower():
+          stream_url = await api_client.get_stream_url(track.id)
+          if stream_url:
+            urls.append(stream_url)
+            track_count += 1
+      
+      if urls:
+        await ctx.info(f"Found {len(urls)} tracks for {best_result.name}. Starting playback.")
+        await _play_urls(ctx, urls)
+      else:
+        await ctx.error(f"Could not get stream URLs for any tracks by {best_result.name}")
+    else:
+      await ctx.error(f"Could not find tracks for artist {best_result.name}")
+
+
 # --- Main Execution ---
 def main():
   """Entry point for the direct execution server."""
