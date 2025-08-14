@@ -45,3 +45,7 @@ Make sure the selected player is installed on your system and accessible in your
 ```bash
 env query="lana del ray" uv run test_mcp_cli.py
 ```
+
+reference:
+- https://github.com/bradfitz/mcp
+- https://mpv.io/manual/master/#playlist-manipulation
