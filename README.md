@@ -4,9 +4,11 @@ An MCP service for searching and playing music from a DAB-like API, inspired by 
 
 This service exposes tools to search for artists, albums, and songs, and can play them using a local media player.
 
+![](./assets/2025-08-14-16-59-56.png)
+
 ## Installation
 
-1.  Ensure you have Python 3.9+ and `pip` installed.
+1.  Ensure you have Python 3.10+ and `pip` installed.
 2.  Clone this repository.
 3.  Install the project dependencies from the root directory of the project:
 
