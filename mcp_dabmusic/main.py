@@ -234,37 +234,9 @@ async def proxy_audio(request: Request):
   if not stream_url:
     return Response(status_code=404, content="Stream URL not found.")
 
-  async with httpx.AsyncClient() as client:
-    try:
-      # Stream the response from the original URL
-      req = client.build_request("GET", stream_url)
-      # Pass range headers if mpv sends them
-      if "range" in request.headers:
-        req.headers["Range"] = request.headers["Range"]
-
-      r = await client.send(req, stream=True, follow_redirects=True)
-      r.raise_for_status()
-
-      # Prepare headers for the proxy response
-      headers = {
-        "Content-Type": r.headers.get("Content-Type"),
-        "Accept-Ranges": r.headers.get("Accept-Ranges"),
-        "Content-Length": r.headers.get("Content-Length"),  # Important for mpv
-        # Add other headers as needed
-      }
-      # If it's a range request, status code might be 206
-      status_code = r.status_code
-
-      return StreamingResponse(
-        r.aiter_bytes(), headers=headers, status_code=status_code
-      )
-    except httpx.HTTPStatusError as e:
-      return Response(
-        status_code=e.response.status_code,
-        content=f"HTTP error: {e.response.status_code}",
-      )
-    except httpx.RequestError as e:
-      return Response(status_code=500, content=f"Request error: {e}")
+  # Return 302 redirect to the actual stream URL
+  from starlette.responses import RedirectResponse
+  return RedirectResponse(url=stream_url, status_code=302)
 
 
 # --- IPC Helpers ---
