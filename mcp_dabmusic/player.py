@@ -10,8 +10,9 @@ import json
 import logging
 import os
 import tempfile
-from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Any
+from dataclasses import dataclass
+from dataclasses import field
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -19,41 +20,43 @@ logger = logging.getLogger(__name__)
 @dataclass
 class PlayerGlobals:
     """Shared state for player IPC communication."""
+
     request_counter: int = 0
-    responses: Dict[int, dict] = field(default_factory=dict)
+    responses: dict[int, dict] = field(default_factory=dict)
     shutdown_requested: bool = False
 
 
 @dataclass
 class PlaylistItem:
     """Represents an item in the mpv playlist."""
+
     filename: str
-    current: Optional[bool] = None
-    playing: Optional[bool] = None
-    title: Optional[str] = None
+    current: bool | None = None
+    playing: bool | None = None
+    title: str | None = None
 
 
 class MpvPlayer:
     """
     MPV player interface with IPC communication.
-    
+
     Provides high-level methods for music playback control,
     hiding the complexity of Unix socket IPC communication.
     """
 
     def __init__(self, port: int = 8000):
         self.port = port
-        self.process: Optional[asyncio.subprocess.Process] = None
-        self.ipc_reader: Optional[asyncio.StreamReader] = None
-        self.ipc_writer: Optional[asyncio.StreamWriter] = None
-        self.ipc_reader_task: Optional[asyncio.Task] = None
-        self.socket_path: Optional[str] = None
+        self.process: asyncio.subprocess.Process | None = None
+        self.ipc_reader: asyncio.StreamReader | None = None
+        self.ipc_writer: asyncio.StreamWriter | None = None
+        self.ipc_reader_task: asyncio.Task | None = None
+        self.socket_path: str | None = None
         self.globals = PlayerGlobals()
 
     async def start(self) -> None:
         """Start mpv process and establish IPC connection."""
-        tmpdir = tempfile.gettempdir()
-        self.socket_path = os.path.join(tmpdir, f"mpv-socket-{os.getpid()}")
+        tmpdir = Path(tempfile.gettempdir())
+        self.socket_path = str(tmpdir / f"mpv-socket-{os.getpid()}")
 
         try:
             # Start mpv process
@@ -67,21 +70,17 @@ class MpvPlayer:
 
             # Wait for socket to be created
             for _ in range(20):
-                if os.path.exists(self.socket_path):
+                if Path(self.socket_path).exists():
                     break
                 await asyncio.sleep(0.1)
             else:
                 raise RuntimeError(f"mpv IPC socket not found at {self.socket_path}")
 
             # Connect to IPC socket
-            self.ipc_reader, self.ipc_writer = await asyncio.open_unix_connection(
-                self.socket_path
-            )
+            self.ipc_reader, self.ipc_writer = await asyncio.open_unix_connection(self.socket_path)
 
             # Start background reader task
-            self.ipc_reader_task = asyncio.create_task(
-                self._ipc_reader_task()
-            )
+            self.ipc_reader_task = asyncio.create_task(self._ipc_reader_task())
 
             logger.info(f"MPV player started with IPC at {self.socket_path}")
 
@@ -94,8 +93,8 @@ class MpvPlayer:
         """Background task that reads all messages from mpv IPC."""
         try:
             while (
-                self.ipc_reader 
-                and not self.ipc_reader.at_eof() 
+                self.ipc_reader
+                and not self.ipc_reader.at_eof()
                 and not self.globals.shutdown_requested
             ):
                 try:
@@ -107,12 +106,12 @@ class MpvPlayer:
                         continue
 
                     response = json.loads(response_raw)
-                    
+
                     # Store responses for commands that expect a reply
                     if "request_id" in response and response.get("error") == "success":
                         self.globals.responses[response["request_id"]] = response
                         logger.debug(f"Stored IPC response for request {response['request_id']}")
-                    
+
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     logger.debug(f"Ignoring malformed JSON from mpv: {response_raw}")
                     continue
@@ -122,14 +121,14 @@ class MpvPlayer:
                 except asyncio.CancelledError:
                     logger.info("IPC reader task cancelled during shutdown")
                     break
-                    
+
         except asyncio.CancelledError:
             logger.info("IPC reader task cancelled")
             raise
         finally:
             logger.debug("IPC reader task finished")
 
-    async def _send_command(self, command: List[str], expect_reply: bool = False) -> Optional[dict]:
+    async def _send_command(self, command: list[str], expect_reply: bool = False) -> dict | None:
         """Send a command to mpv via IPC."""
         if not self.ipc_writer or self.ipc_writer.is_closing():
             logger.error("MPV IPC connection not available")
@@ -158,15 +157,15 @@ class MpvPlayer:
                     logger.debug(f"Received reply for command {command}: {response}")
                     return response
                 await asyncio.sleep(0.1)
-            
+
             logger.warning(f"Timeout waiting for reply to command: {command}")
             return None
-            
+
         return {"result": "success"}  # Fire-and-forget success
 
     # --- Playback Control Methods ---
 
-    async def load_tracks(self, track_urls: List[str], mode: str = "replace") -> bool:
+    async def load_tracks(self, track_urls: list[str], mode: str = "replace") -> bool:
         """Load tracks into mpv playlist."""
         if not track_urls:
             logger.warning("No track URLs provided")
@@ -229,7 +228,7 @@ class MpvPlayer:
 
     # --- Playlist Management Methods ---
 
-    async def get_playlist(self) -> List[PlaylistItem]:
+    async def get_playlist(self) -> list[PlaylistItem]:
         """Get current playlist."""
         response = await self._send_command(["get_property", "playlist"], expect_reply=True)
         if response and response.get("data"):
@@ -257,7 +256,7 @@ class MpvPlayer:
         if index.lower() != "current" and not index.isdigit():
             logger.error(f"Invalid playlist index: {index}")
             return False
-        
+
         result = await self._send_command(["playlist-remove", index])
         return bool(result)
 
@@ -271,7 +270,7 @@ class MpvPlayer:
         if index.lower() not in ["current", "none"] and not index.isdigit():
             logger.error(f"Invalid playlist index: {index}")
             return False
-        
+
         result = await self._send_command(["playlist-play-index", index])
         return bool(result)
 
@@ -333,16 +332,16 @@ class MpvPlayer:
         if self.ipc_writer:
             logger.info("Closing IPC writer...")
             self.ipc_writer.close()
-            if hasattr(self.ipc_writer, 'wait_closed'):
+            if hasattr(self.ipc_writer, "wait_closed"):
                 try:
                     await asyncio.wait_for(self.ipc_writer.wait_closed(), timeout=1.0)
                 except asyncio.TimeoutError:
                     logger.warning("IPC writer close timed out")
 
         # 5. Clean up socket file
-        if self.socket_path and os.path.exists(self.socket_path):
+        if self.socket_path and Path(self.socket_path).exists():
             try:
-                os.remove(self.socket_path)
+                Path(self.socket_path).unlink()
                 logger.info("IPC socket file cleaned up")
             except OSError as e:
                 logger.error(f"Error removing socket file: {e}")
@@ -355,7 +354,7 @@ class MpvPlayer:
     def is_running(self) -> bool:
         """Check if the player is running."""
         return (
-            self.process is not None 
+            self.process is not None
             and self.process.returncode is None
             and self.ipc_writer is not None
             and not self.ipc_writer.is_closing()
@@ -368,27 +367,27 @@ class MpvPlayer:
 
 # --- Player Factory ---
 
-_player_instance: Optional[MpvPlayer] = None
+_player_instance: MpvPlayer | None = None
 
 
 async def get_player(port: int = 8000) -> MpvPlayer:
     """Get or create the global player instance."""
     global _player_instance
-    
+
     if _player_instance is None or not _player_instance.is_running:
         if _player_instance is not None:
             await _player_instance.shutdown()
-        
+
         _player_instance = MpvPlayer(port=port)
         await _player_instance.start()
-    
+
     return _player_instance
 
 
 async def shutdown_player() -> None:
     """Shutdown the global player instance."""
     global _player_instance
-    
+
     if _player_instance is not None:
         await _player_instance.shutdown()
         _player_instance = None

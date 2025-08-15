@@ -1,1 +1,1 @@
-# This file makes mcp_dabmusic a Python package
+"""MCP service for playing music from a DAB-like API."""
