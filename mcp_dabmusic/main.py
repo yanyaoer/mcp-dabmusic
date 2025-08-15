@@ -1,14 +1,12 @@
 import argparse
 import asyncio
 import os
-import json
-import tempfile
 import signal
 import logging
 from typing import List, Optional, Literal
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # Starlette imports for the proxy endpoint
 from starlette.requests import Request
@@ -20,6 +18,7 @@ from mcp.server.fastmcp import FastMCP, Context
 from pydantic import BaseModel
 
 from mcp_dabmusic.dab_api import DabApiClient
+from mcp_dabmusic.player import MpvPlayer, get_player, shutdown_player
 
 # --- Logging Configuration ---
 logger = logging.getLogger(__name__)
@@ -65,13 +64,6 @@ class SearchResultItem(BaseModel):
   album: Optional[str] = None
 
 
-class PlaylistItem(BaseModel):
-  filename: str
-  current: Optional[bool] = None
-  playing: Optional[bool] = None
-  title: Optional[str] = None
-
-
 class OperationResult(BaseModel):
   status: str  # "success" | "error"
   message: str
@@ -94,129 +86,7 @@ class OperationResult(BaseModel):
 @dataclass
 class AppContext:
   api_client: DabApiClient
-  mpv_process: Optional[asyncio.subprocess.Process] = None
-  ipc_reader: Optional[asyncio.StreamReader] = None
-  ipc_writer: Optional[asyncio.StreamWriter] = None
-  ipc_reader_task: Optional[asyncio.Task] = None
-  ipc_socket_path: Optional[str] = None
-  # Shared state for IPC communication
-  ipc_globals: dict = field(
-    default_factory=lambda: {
-      "request_counter": 0,
-      "responses": {},
-      "shutdown_requested": False,
-    }
-  )
-  # Store the port for proxy URLs
   port: int = 8000
-
-  async def shutdown_ipc(self):
-    """Clean shutdown of IPC connections and mpv process.
-    
-    This method provides a graceful shutdown sequence:
-    1. Sets shutdown_requested flag to signal background tasks
-    2. Sends quit command to mpv via IPC
-    3. Cancels the IPC reader task with timeout
-    4. Waits for mpv process to exit gracefully (2s timeout)
-    5. Terminates/kills mpv if it doesn't exit gracefully
-    6. Closes IPC streams properly
-    7. Cleans up the Unix socket file
-    
-    Called automatically during app shutdown via lifespan context manager.
-    Can also be called manually via the graceful_shutdown tool.
-    """
-    logger.info("Initiating IPC shutdown...")
-    self.ipc_globals["shutdown_requested"] = True
-    
-    # 1. Send quit command to mpv
-    if self.ipc_writer and not self.ipc_writer.is_closing():
-      try:
-        logger.info("Sending quit command to mpv...")
-        self.ipc_writer.write(b'{"command": ["quit"]}\n')
-        await self.ipc_writer.drain()
-        logger.info("Quit command sent to mpv")
-      except (BrokenPipeError, ConnectionResetError, OSError):
-        logger.debug("Connection already closed when sending quit command")
-
-    # 2. Cancel reader task
-    if self.ipc_reader_task and not self.ipc_reader_task.done():
-      logger.info("Cancelling IPC reader task...")
-      self.ipc_reader_task.cancel()
-      try:
-        await asyncio.wait_for(self.ipc_reader_task, timeout=1.0)
-      except (asyncio.CancelledError, asyncio.TimeoutError):
-        logger.debug("IPC reader task cancelled/timed out")
-
-    # 3. Wait for mpv process to exit gracefully
-    if self.mpv_process and self.mpv_process.returncode is None:
-      try:
-        logger.info("Waiting for mpv process to exit...")
-        await asyncio.wait_for(self.mpv_process.wait(), timeout=2.0)
-        logger.info("mpv process exited gracefully")
-      except asyncio.TimeoutError:
-        logger.warning("mpv process didn't exit gracefully, terminating...")
-        self.mpv_process.terminate()
-        try:
-          await asyncio.wait_for(self.mpv_process.wait(), timeout=1.0)
-        except asyncio.TimeoutError:
-          logger.warning("Force killing mpv process...")
-          self.mpv_process.kill()
-          await self.mpv_process.wait()
-
-    # 4. Close IPC streams
-    if self.ipc_writer:
-      logger.info("Closing IPC writer...")
-      self.ipc_writer.close()
-      if hasattr(self.ipc_writer, 'wait_closed'):
-        try:
-          await asyncio.wait_for(self.ipc_writer.wait_closed(), timeout=1.0)
-        except asyncio.TimeoutError:
-          logger.warning("IPC writer close timed out")
-
-    # 5. Clean up socket file
-    if self.ipc_socket_path and os.path.exists(self.ipc_socket_path):
-      try:
-        os.remove(self.ipc_socket_path)
-        logger.info("IPC socket file cleaned up")
-      except OSError as e:
-        logger.error(f"Error removing socket file: {e}")
-
-    logger.info("IPC shutdown completed")
-
-
-# --- IPC Background Task ---
-async def ipc_reader_task(reader: asyncio.StreamReader, ipc_globals: dict):
-  """A background task that reads all messages from mpv and sorts them."""
-  try:
-    while not reader.at_eof() and not ipc_globals.get("shutdown_requested", False):
-      try:
-        response_raw = await reader.readline()
-        if not response_raw:
-          if reader.at_eof():
-            logger.info("MPV IPC connection closed")
-            break
-          continue
-
-        response = json.loads(response_raw)
-        # Store responses for commands that expect a reply
-        if "request_id" in response and response.get("error") == "success":
-          ipc_globals["responses"][response["request_id"]] = response
-          logger.debug(f"Stored IPC response for request {response['request_id']}")
-        # We could also handle events here if needed in the future
-      except (json.JSONDecodeError, UnicodeDecodeError):
-        logger.debug(f"Ignoring malformed JSON from mpv: {response_raw}")
-        continue
-      except ConnectionResetError:
-        logger.warning("MPV IPC connection was reset")
-        break
-      except asyncio.CancelledError:
-        logger.info("IPC reader task cancelled during shutdown")
-        break
-  except asyncio.CancelledError:
-    logger.info("IPC reader task cancelled")
-    raise
-  finally:
-    logger.debug("IPC reader task finished")
 
 
 # --- Argument Parsing ---
@@ -236,44 +106,21 @@ GLOBAL_PORT = args.port
 # --- Lifespan Management ---
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
-  """Manage mpv lifecycle and IPC connection."""
-  tmpdir = tempfile.gettempdir()
-  ipc_socket_path = os.path.join(tmpdir, f"mpv-socket-{os.getpid()}")
-
-  context = AppContext(api_client=DabApiClient(), port=args.port, ipc_socket_path=ipc_socket_path)
+  """Manage application lifecycle and initialize player."""
+  context = AppContext(api_client=DabApiClient(), port=args.port)
 
   try:
-    context.mpv_process = await asyncio.create_subprocess_exec(
-      "mpv",
-      "--idle",
-      f"--input-ipc-server={ipc_socket_path}",
-      stdout=asyncio.subprocess.DEVNULL,
-      stderr=asyncio.subprocess.DEVNULL,
-    )
-
-    for _ in range(20):
-      if os.path.exists(ipc_socket_path):
-        break
-      await asyncio.sleep(0.1)
-    else:
-      raise RuntimeError(f"mpv IPC socket not found at {ipc_socket_path}")
-
-    context.ipc_reader, context.ipc_writer = await asyncio.open_unix_connection(
-      ipc_socket_path
-    )
-    context.ipc_reader_task = asyncio.create_task(
-      ipc_reader_task(context.ipc_reader, context.ipc_globals)
-    )
-
-    logger.info(f"DabMusicService started, connected to mpv IPC at {ipc_socket_path}")
+    # Initialize the global player instance
+    await get_player(port=args.port)
+    logger.info("DabMusicService started with MPV player")
     yield context
 
   finally:
     logger.info("Stopping DabMusicService...")
     try:
-      await context.shutdown_ipc()
+      await shutdown_player()
     except Exception as e:
-      logger.error(f"Error during IPC shutdown: {e}")
+      logger.error(f"Error during player shutdown: {e}")
     logger.info("DabMusicService stopped")
 
 
@@ -327,48 +174,7 @@ def with_error_handling(func):
   return wrapper
 
 
-async def send_mpv_command(
-  ctx: Context, command: list, expect_reply: bool = False
-) -> Optional[dict]:
-  """Sends a command to the mpv IPC socket, optionally waiting for a reply."""
-  app_context = ctx.request_context.lifespan_context
-  writer = app_context.ipc_writer
-  if not writer or writer.is_closing():
-    logger.error("mpv IPC connection not available")
-    await ctx.error("mpv IPC connection not available.")
-    return None
-
-  ipc_globals = app_context.ipc_globals
-  ipc_globals["request_counter"] += 1
-  request_id = ipc_globals["request_counter"]
-
-  cmd_payload = {"command": command, "request_id": request_id}
-  message = json.dumps(cmd_payload) + "\n"
-
-  logger.debug(f"Sending mpv command: {command} (id: {request_id})")
-
-  try:
-    writer.write(message.encode("utf-8"))
-    await writer.drain()
-  except (BrokenPipeError, ConnectionResetError) as e:
-    logger.error(f"Failed to send command to mpv: {e}")
-    await ctx.error(f"Failed to send command to mpv: {e}")
-    return None
-
-  if expect_reply:
-    for _ in range(20):  # Wait up to 2 seconds for a reply
-      if request_id in ipc_globals["responses"]:
-        response = ipc_globals["responses"].pop(request_id)
-        logger.debug(f"Received reply for command {command}: {response}")
-        return response
-      await asyncio.sleep(0.1)
-    logger.warning(f"Timeout waiting for reply to command: {command}")
-    await ctx.error(f"Timeout waiting for reply to command: {command}")
-    return None
-  return {"result": "success"}  # Fire-and-forget success
-
-
-# --- Tool Definitions ---
+# --- Helper Functions ---
 @mcp.tool()
 async def search(
   ctx: Context[None, AppContext], query: str, type: str
@@ -426,21 +232,26 @@ async def _play_track_ids(
   track_ids: List[str],
   mode: Literal["replace", "append"],
 ):
-  """Loads a list of track IDs into mpv, replacing the queue or appending to it, using the proxy."""
+  """Loads a list of track IDs into the player using proxy URLs."""
   if not track_ids:
     await ctx.error("No track IDs to play.")
     return
 
+  player = await get_player()
   port = ctx.request_context.lifespan_context.port
 
-  for i, track_id in enumerate(track_ids):
-    proxy_url = f"http://127.0.0.1:{port}/proxy_audio?track_id={track_id}"
-    # If replacing, the first track uses 'replace', subsequent tracks use 'append'.
-    # If appending, all tracks use 'append'.
-    play_mode = "replace" if i == 0 and mode == "replace" else "append"
-    await send_mpv_command(ctx, ["loadfile", proxy_url, play_mode])
+  # Generate proxy URLs for all tracks
+  proxy_urls = [
+    f"http://127.0.0.1:{port}/proxy_audio?track_id={track_id}" for track_id in track_ids
+  ]
 
-  await ctx.info(f"Sent {len(track_ids)} tracks to mpv via proxy in '{mode}' mode.")
+  # Load tracks into player
+  success = await player.load_tracks(proxy_urls, mode=mode)
+
+  if success:
+    await ctx.info(f"Loaded {len(track_ids)} tracks into player in '{mode}' mode.")
+  else:
+    await ctx.error(f"Failed to load tracks into player.")
 
 
 @mcp.tool()
@@ -460,10 +271,13 @@ async def play_song(
 async def play_album(
   ctx: Context[None, AppContext], album_id: str, add_to_queue: bool = False
 ) -> OperationResult:
-  """Play an entire album by its ID, or add it to the queue."""
+  """Play an entire album by its ID, or add it to the queue.
+
+  If the user wants to play the entire album, please find the album_id by
+  search tool before."""
   api_client = ctx.request_context.lifespan_context.api_client
   album = await api_client.get_album(album_id)
-  
+
   if not album or not album.tracks:
     return OperationResult.error(
       f"Could not find tracks for album {album_id}",
@@ -472,7 +286,7 @@ async def play_album(
 
   track_ids = [track.id for track in album.tracks]
   mode = "append" if add_to_queue else "replace"
-  
+
   await ctx.info(f"Found {len(track_ids)} tracks for album '{album.title}'.")
   await _play_track_ids(ctx, track_ids, mode=mode)
 
@@ -544,7 +358,7 @@ async def play_with_query(
   elif best_type == "album":
     await ctx.info(f"Playing album: {best_result.title} by {best_result.artist}")
     album = await api_client.get_album(best_result.id)
-    
+
     if not album or not album.tracks:
       return OperationResult.error(
         f"Could not fetch album details for {best_result.id}",
@@ -555,7 +369,7 @@ async def play_with_query(
     track_ids = [track.id for track in album.tracks]
     await ctx.info(f"Found {len(track_ids)} tracks in album.")
     await _play_track_ids(ctx, track_ids, mode=mode)
-    
+
     message = f"Album '{best_result.title}' by {best_result.artist} {'added to queue' if add_to_queue else 'started playing'} ({len(track_ids)} tracks)"
     return OperationResult.success(
       message,
@@ -623,9 +437,12 @@ async def seek(
       mode: 'relative' seeks from the current position. 'absolute' seeks from the beginning.
       is_percent: If true, 'value' is treated as a percentage instead of seconds.
   """
-  seek_mode = f"{mode}{'-percent' if is_percent else ''}"
-  await send_mpv_command(ctx, ["seek", value, seek_mode])
-  await ctx.info(f"Seeking {value}{'%' if is_percent else 's'} ({mode}).")
+  player = await get_player()
+  success = await player.seek(value, mode, is_percent)
+  if success:
+    await ctx.info(f"Seeking {value}{'%' if is_percent else 's'} ({mode}).")
+  else:
+    await ctx.error("Failed to seek.")
 
 
 @mcp.tool()
@@ -636,12 +453,15 @@ async def revert_seek(ctx: Context[None, AppContext], mark: bool = False):
   Args:
       mark: If true, marks the current position to be returned to later.
   """
-  if mark:
-    await send_mpv_command(ctx, ["revert-seek", "mark"])
-    await ctx.info("Current position marked for later return.")
+  player = await get_player()
+  success = await player.revert_seek(mark)
+  if success:
+    if mark:
+      await ctx.info("Current position marked for later return.")
+    else:
+      await ctx.info("Reverted to previous playback position.")
   else:
-    await send_mpv_command(ctx, ["revert-seek"])
-    await ctx.info("Reverted to previous playback position.")
+    await ctx.error("Failed to revert seek.")
 
 
 @mcp.tool()
@@ -649,8 +469,12 @@ async def frame_step(ctx: Context[None, AppContext], frames: int = 1):
   """
   Step forward by a number of frames (for video).
   """
-  await send_mpv_command(ctx, ["frame-step", frames])
-  await ctx.info(f"Stepped forward {frames} frame(s).")
+  player = await get_player()
+  success = await player.frame_step(frames)
+  if success:
+    await ctx.info(f"Stepped forward {frames} frame(s).")
+  else:
+    await ctx.error("Failed to step frames.")
 
 
 @mcp.tool()
@@ -658,16 +482,21 @@ async def frame_back_step(ctx: Context[None, AppContext]):
   """
   Step backward by one frame (for video).
   """
-  await send_mpv_command(ctx, ["frame-back-step"])
-  await ctx.info("Stepped back one frame.")
+  player = await get_player()
+  success = await player.frame_back_step()
+  if success:
+    await ctx.info("Stepped back one frame.")
+  else:
+    await ctx.error("Failed to step back.")
 
 
 @mcp.tool()
 async def pause(ctx: Context[None, AppContext]) -> OperationResult:
   """Pause the currently playing music."""
   try:
-    result = await send_mpv_command(ctx, ["set_property", "pause", True])
-    if result:
+    player = await get_player()
+    success = await player.pause()
+    if success:
       await ctx.info("Playback paused.")
       return OperationResult.success("Playback paused")
     else:
@@ -680,8 +509,9 @@ async def pause(ctx: Context[None, AppContext]) -> OperationResult:
 async def resume(ctx: Context[None, AppContext]) -> OperationResult:
   """Resume the currently playing music."""
   try:
-    result = await send_mpv_command(ctx, ["set_property", "pause", False])
-    if result:
+    player = await get_player()
+    success = await player.resume()
+    if success:
       await ctx.info("Playback resumed.")
       return OperationResult.success("Playback resumed")
     else:
@@ -701,14 +531,15 @@ async def stop(
   Args:
       keep_playlist: If true, the current playlist is not cleared.
   """
-  if keep_playlist:
-    result = await send_mpv_command(ctx, ["stop", "keep-playlist"])
-    message = "Playback stopped; playlist preserved"
-  else:
-    result = await send_mpv_command(ctx, ["stop"])
-    message = "Playback stopped and playlist cleared"
+  player = await get_player()
+  success = await player.stop(keep_playlist=keep_playlist)
 
-  if result:
+  if success:
+    message = (
+      "Playback stopped; playlist preserved"
+      if keep_playlist
+      else "Playback stopped and playlist cleared"
+    )
     await ctx.info(message + ".")
     return OperationResult.success(message, keep_playlist=keep_playlist)
   else:
@@ -716,15 +547,25 @@ async def stop(
 
 
 @mcp.tool()
-async def get_playlist(ctx: Context[None, AppContext]) -> List[PlaylistItem]:
+async def get_playlist(ctx: Context[None, AppContext]):
   """Get the current playlist."""
-  response = await send_mpv_command(
-    ctx, ["get_property", "playlist"], expect_reply=True
-  )
-  if response and response.get("data"):
-    playlist_data = response["data"]
-    return [PlaylistItem(**item) for item in playlist_data]
-  return []
+  from mcp_dabmusic.player import PlaylistItem
+
+  player = await get_player()
+  playlist = await player.get_playlist()
+
+  # Convert to dict format for MCP response
+  playlist_data = [
+    {
+      "filename": item.filename,
+      "current": item.current,
+      "playing": item.playing,
+      "title": item.title,
+    }
+    for item in playlist
+  ]
+
+  return playlist_data
 
 
 @mcp.tool()
@@ -733,9 +574,9 @@ async def next_track(
   ctx: Context[None, AppContext], force: bool = False
 ) -> OperationResult:
   """Play the next track in the queue."""
-  command = ["playlist-next", "force"] if force else ["playlist-next", "weak"]
-  result = await send_mpv_command(ctx, command)
-  if result:
+  player = await get_player()
+  success = await player.next_track(force=force)
+  if success:
     await ctx.info("Playing next track.")
     return OperationResult.success("Switched to next track", force=force)
   else:
@@ -748,9 +589,9 @@ async def previous_track(
   ctx: Context[None, AppContext], force: bool = False
 ) -> OperationResult:
   """Play the previous track in the queue."""
-  command = ["playlist-prev", "force"] if force else ["playlist-prev", "weak"]
-  result = await send_mpv_command(ctx, command)
-  if result:
+  player = await get_player()
+  success = await player.previous_track(force=force)
+  if success:
     await ctx.info("Playing previous track.")
     return OperationResult.success("Switched to previous track", force=force)
   else:
@@ -761,8 +602,9 @@ async def previous_track(
 @with_error_handling
 async def shuffle_playlist(ctx: Context[None, AppContext]) -> OperationResult:
   """Shuffle the current playlist."""
-  result = await send_mpv_command(ctx, ["playlist-shuffle"])
-  if result:
+  player = await get_player()
+  success = await player.shuffle_playlist()
+  if success:
     await ctx.info("Playlist shuffled.")
     return OperationResult.success("Playlist shuffled")
   else:
@@ -773,8 +615,9 @@ async def shuffle_playlist(ctx: Context[None, AppContext]) -> OperationResult:
 @with_error_handling
 async def unshuffle_playlist(ctx: Context[None, AppContext]) -> OperationResult:
   """Unshuffle the current playlist."""
-  result = await send_mpv_command(ctx, ["playlist-unshuffle"])
-  if result:
+  player = await get_player()
+  success = await player.unshuffle_playlist()
+  if success:
     await ctx.info("Playlist unshuffled.")
     return OperationResult.success("Playlist unshuffled")
   else:
@@ -785,8 +628,9 @@ async def unshuffle_playlist(ctx: Context[None, AppContext]) -> OperationResult:
 async def clear_playlist(ctx: Context[None, AppContext]) -> OperationResult:
   """Clear the current playlist."""
   try:
-    result = await send_mpv_command(ctx, ["playlist-clear"])
-    if result:
+    player = await get_player()
+    success = await player.clear_playlist()
+    if success:
       await ctx.info("Playlist cleared.")
       return OperationResult.success("Playlist cleared")
     else:
@@ -801,14 +645,10 @@ async def remove_from_playlist(
   ctx: Context[None, AppContext], index: str
 ) -> OperationResult:
   """Remove a track from the playlist by its index or 'current'."""
-  # The command requires an integer or "current", so we validate.
-  if index.lower() != "current" and not index.isdigit():
-    return OperationResult.error(
-      "Index must be a number or the word 'current'", provided_index=index
-    )
+  player = await get_player()
+  success = await player.remove_from_playlist(index)
 
-  result = await send_mpv_command(ctx, ["playlist-remove", index])
-  if result:
+  if success:
     await ctx.info(f"Removed track at index {index} from playlist.")
     return OperationResult.success(
       f"Removed track at index {index} from playlist", index=index
@@ -825,8 +665,10 @@ async def move_in_playlist(
   ctx: Context[None, AppContext], from_index: int, to_index: int
 ) -> OperationResult:
   """Move a track within the playlist."""
-  result = await send_mpv_command(ctx, ["playlist-move", from_index, to_index])
-  if result:
+  player = await get_player()
+  success = await player.move_in_playlist(from_index, to_index)
+
+  if success:
     await ctx.info(f"Moved track from index {from_index} to {to_index}.")
     return OperationResult.success(
       f"Moved track from index {from_index} to {to_index}",
@@ -847,13 +689,10 @@ async def play_from_playlist(
   ctx: Context[None, AppContext], index: str
 ) -> OperationResult:
   """Play a track from the playlist by its index or 'current'/'none'."""
-  if index.lower() not in ["current", "none"] and not index.isdigit():
-    return OperationResult.error(
-      "Index must be a number or 'current' or 'none'", provided_index=index
-    )
+  player = await get_player()
+  success = await player.play_from_playlist(index)
 
-  result = await send_mpv_command(ctx, ["playlist-play-index", index])
-  if result:
+  if success:
     await ctx.info(f"Playing track at index {index} from playlist.")
     return OperationResult.success(
       f"Playing track at index {index} from playlist", index=index
@@ -865,12 +704,10 @@ async def play_from_playlist(
 @mcp.tool()
 @with_error_handling
 async def graceful_shutdown(ctx: Context[None, AppContext]) -> OperationResult:
-  """Gracefully shutdown the mpv process and IPC connections."""
-  app_context = ctx.request_context.lifespan_context
-  
+  """Gracefully shutdown the player and its connections."""
   try:
-    await ctx.info("Initiating graceful shutdown of mpv and IPC connections...")
-    await app_context.shutdown_ipc()
+    await ctx.info("Initiating graceful shutdown of player...")
+    await shutdown_player()
     return OperationResult.success("Graceful shutdown completed successfully")
   except Exception as e:
     return OperationResult.error(f"Error during graceful shutdown: {str(e)}")

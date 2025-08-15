@@ -52,21 +52,42 @@ The service operates as a FastMCP-based HTTP server with these key architectural
 ### Core Components
 1. **MCP Server (`main.py`)**: FastMCP application exposing music control tools
 2. **DAB API Client (`dab_api.py`)**: HTTP client for music search and stream URL retrieval  
-3. **MPV IPC Integration**: Unix socket-based communication with mpv subprocess
+3. **Player Module (`player.py`)**: Encapsulated MPV player management with IPC communication
 4. **Audio Proxy**: Local HTTP endpoint that fetches fresh CDN URLs and streams audio
 
 ### Key Architectural Patterns
-- **Lifespan Management**: `AppContext` manages mpv subprocess lifecycle and IPC connections
+- **Player Abstraction**: `MpvPlayer` class encapsulates all mpv IPC logic
+- **Factory Pattern**: `get_player()` provides singleton player instance management
 - **Proxy Pattern**: Local proxy URLs prevent CDN URL expiration issues  
 - **Async IPC**: Background task continuously reads mpv responses and routes them by request_id
 - **Error Handling Decorator**: `@with_error_handling` provides consistent error responses across tools
 
 ### MPV Integration Flow
-1. Tool functions generate proxy URLs (`http://127.0.0.1:PORT/proxy_audio?track_id=ID`)
-2. Commands sent to mpv via JSON IPC (`send_mpv_command`)
+1. Tool functions call player methods (e.g., `player.load_tracks()`)
+2. Player generates proxy URLs and sends commands to mpv via JSON IPC
 3. MPV requests audio from proxy endpoint
 4. Proxy fetches fresh stream URL from DAB API and redirects (HTTP 302)
 5. Background IPC reader task processes mpv responses
+
+### Player Module (`player.py`)
+The player module provides a clean interface for mpv control:
+
+#### MpvPlayer Class
+- **Lifecycle**: `start()`, `shutdown()`, `is_running`
+- **Playback**: `load_tracks()`, `pause()`, `resume()`, `stop()`
+- **Navigation**: `next_track()`, `previous_track()`, `seek()`
+- **Playlist**: `get_playlist()`, `clear_playlist()`, `shuffle_playlist()`
+- **Advanced**: `frame_step()`, `revert_seek()`
+
+#### Factory Functions
+- `get_player(port)`: Get or create singleton player instance
+- `shutdown_player()`: Shutdown global player instance
+
+#### Benefits of Player Module
+- **Separation of Concerns**: IPC logic isolated from MCP tools
+- **Testability**: Player can be tested independently
+- **Reusability**: Player class can be used outside MCP context
+- **Maintainability**: Single place for all mpv interaction logic
 
 ## Critical Implementation Details
 
