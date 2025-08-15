@@ -98,41 +98,125 @@ class AppContext:
   ipc_reader: Optional[asyncio.StreamReader] = None
   ipc_writer: Optional[asyncio.StreamWriter] = None
   ipc_reader_task: Optional[asyncio.Task] = None
+  ipc_socket_path: Optional[str] = None
   # Shared state for IPC communication
   ipc_globals: dict = field(
     default_factory=lambda: {
       "request_counter": 0,
       "responses": {},
+      "shutdown_requested": False,
     }
   )
   # Store the port for proxy URLs
   port: int = 8000
 
+  async def shutdown_ipc(self):
+    """Clean shutdown of IPC connections and mpv process.
+    
+    This method provides a graceful shutdown sequence:
+    1. Sets shutdown_requested flag to signal background tasks
+    2. Sends quit command to mpv via IPC
+    3. Cancels the IPC reader task with timeout
+    4. Waits for mpv process to exit gracefully (2s timeout)
+    5. Terminates/kills mpv if it doesn't exit gracefully
+    6. Closes IPC streams properly
+    7. Cleans up the Unix socket file
+    
+    Called automatically during app shutdown via lifespan context manager.
+    Can also be called manually via the graceful_shutdown tool.
+    """
+    logger.info("Initiating IPC shutdown...")
+    self.ipc_globals["shutdown_requested"] = True
+    
+    # 1. Send quit command to mpv
+    if self.ipc_writer and not self.ipc_writer.is_closing():
+      try:
+        logger.info("Sending quit command to mpv...")
+        self.ipc_writer.write(b'{"command": ["quit"]}\n')
+        await self.ipc_writer.drain()
+        logger.info("Quit command sent to mpv")
+      except (BrokenPipeError, ConnectionResetError, OSError):
+        logger.debug("Connection already closed when sending quit command")
+
+    # 2. Cancel reader task
+    if self.ipc_reader_task and not self.ipc_reader_task.done():
+      logger.info("Cancelling IPC reader task...")
+      self.ipc_reader_task.cancel()
+      try:
+        await asyncio.wait_for(self.ipc_reader_task, timeout=1.0)
+      except (asyncio.CancelledError, asyncio.TimeoutError):
+        logger.debug("IPC reader task cancelled/timed out")
+
+    # 3. Wait for mpv process to exit gracefully
+    if self.mpv_process and self.mpv_process.returncode is None:
+      try:
+        logger.info("Waiting for mpv process to exit...")
+        await asyncio.wait_for(self.mpv_process.wait(), timeout=2.0)
+        logger.info("mpv process exited gracefully")
+      except asyncio.TimeoutError:
+        logger.warning("mpv process didn't exit gracefully, terminating...")
+        self.mpv_process.terminate()
+        try:
+          await asyncio.wait_for(self.mpv_process.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+          logger.warning("Force killing mpv process...")
+          self.mpv_process.kill()
+          await self.mpv_process.wait()
+
+    # 4. Close IPC streams
+    if self.ipc_writer:
+      logger.info("Closing IPC writer...")
+      self.ipc_writer.close()
+      if hasattr(self.ipc_writer, 'wait_closed'):
+        try:
+          await asyncio.wait_for(self.ipc_writer.wait_closed(), timeout=1.0)
+        except asyncio.TimeoutError:
+          logger.warning("IPC writer close timed out")
+
+    # 5. Clean up socket file
+    if self.ipc_socket_path and os.path.exists(self.ipc_socket_path):
+      try:
+        os.remove(self.ipc_socket_path)
+        logger.info("IPC socket file cleaned up")
+      except OSError as e:
+        logger.error(f"Error removing socket file: {e}")
+
+    logger.info("IPC shutdown completed")
+
 
 # --- IPC Background Task ---
 async def ipc_reader_task(reader: asyncio.StreamReader, ipc_globals: dict):
   """A background task that reads all messages from mpv and sorts them."""
-  while not reader.at_eof():
-    try:
-      response_raw = await reader.readline()
-      if not response_raw:
-        if reader.at_eof():
-          logger.info("MPV IPC connection closed")
-          break
-        continue
+  try:
+    while not reader.at_eof() and not ipc_globals.get("shutdown_requested", False):
+      try:
+        response_raw = await reader.readline()
+        if not response_raw:
+          if reader.at_eof():
+            logger.info("MPV IPC connection closed")
+            break
+          continue
 
-      response = json.loads(response_raw)
-      # Store responses for commands that expect a reply
-      if "request_id" in response and response.get("error") == "success":
-        ipc_globals["responses"][response["request_id"]] = response
-        logger.debug(f"Stored IPC response for request {response['request_id']}")
-      # We could also handle events here if needed in the future
-    except (json.JSONDecodeError, UnicodeDecodeError):
-      logger.debug(f"Ignoring malformed JSON from mpv: {response_raw}")
-      continue
-    except ConnectionResetError:
-      logger.warning("MPV IPC connection was reset")
-      break
+        response = json.loads(response_raw)
+        # Store responses for commands that expect a reply
+        if "request_id" in response and response.get("error") == "success":
+          ipc_globals["responses"][response["request_id"]] = response
+          logger.debug(f"Stored IPC response for request {response['request_id']}")
+        # We could also handle events here if needed in the future
+      except (json.JSONDecodeError, UnicodeDecodeError):
+        logger.debug(f"Ignoring malformed JSON from mpv: {response_raw}")
+        continue
+      except ConnectionResetError:
+        logger.warning("MPV IPC connection was reset")
+        break
+      except asyncio.CancelledError:
+        logger.info("IPC reader task cancelled during shutdown")
+        break
+  except asyncio.CancelledError:
+    logger.info("IPC reader task cancelled")
+    raise
+  finally:
+    logger.debug("IPC reader task finished")
 
 
 # --- Argument Parsing ---
@@ -156,7 +240,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
   tmpdir = tempfile.gettempdir()
   ipc_socket_path = os.path.join(tmpdir, f"mpv-socket-{os.getpid()}")
 
-  context = AppContext(api_client=DabApiClient(), port=args.port)
+  context = AppContext(api_client=DabApiClient(), port=args.port, ipc_socket_path=ipc_socket_path)
 
   try:
     context.mpv_process = await asyncio.create_subprocess_exec(
@@ -185,81 +269,12 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     yield context
 
   finally:
-    logger.info("Stopping DabMusicService... (start finally block)")
-
-    # Create a list of cleanup tasks to run concurrently with timeout
-    cleanup_tasks = []
-
-    # 1. Cancel the reader task
-    if context.ipc_reader_task:
-      logger.info("Cancelling ipc_reader_task...")
-      context.ipc_reader_task.cancel()
-
-    # 2. Send quit command to mpv
-    async def quit_mpv():
-      if context.ipc_writer and not context.ipc_writer.is_closing():
-        try:
-          logger.info("Sending quit command to mpv...")
-          context.ipc_writer.write(b'{ "command": ["quit"] }\n')
-          await context.ipc_writer.drain()
-          logger.info("Quit command sent")
-        except (BrokenPipeError, ConnectionResetError):
-          logger.debug("BrokenPipeError/ConnectionResetError when sending quit")
-          pass
-
-    cleanup_tasks.append(quit_mpv())
-
-    # 3. Wait for mpv process to exit
-    async def wait_mpv_exit():
-      if context.mpv_process and context.mpv_process.returncode is None:
-        try:
-          logger.info("Waiting for mpv process to exit...")
-          await context.mpv_process.wait()
-          logger.info("mpv process exited")
-        except Exception as e:
-          logger.error(f"Error waiting for mpv process: {e}")
-          if context.mpv_process and context.mpv_process.returncode is None:
-            logger.warning("Force killing mpv process...")
-            context.mpv_process.kill()
-            await context.mpv_process.wait()
-
-    cleanup_tasks.append(wait_mpv_exit())
-
-    # 4. Wait for reader task to finish
-    async def wait_reader_task():
-      if context.ipc_reader_task:
-        try:
-          await context.ipc_reader_task
-          logger.info("ipc_reader_task finished")
-        except asyncio.CancelledError:
-          logger.debug("ipc_reader_task cancelled as expected")
-
-    cleanup_tasks.append(wait_reader_task())
-
-    # Run all cleanup tasks concurrently with a timeout
+    logger.info("Stopping DabMusicService...")
     try:
-      await asyncio.wait_for(
-        asyncio.gather(*cleanup_tasks, return_exceptions=True), timeout=2.0
-      )
-    except asyncio.TimeoutError:
-      logger.warning("Cleanup timed out, forcing shutdown...")
-
-    # 5. Close streams
-    if context.ipc_writer:
-      logger.info("Closing ipc_writer...")
-      context.ipc_writer.close()
-      logger.info("ipc_writer closed")
-
-    # 6. Clean up socket file
-    if os.path.exists(ipc_socket_path):
-      logger.info(f"Removing socket file: {ipc_socket_path}...")
-      try:
-        os.remove(ipc_socket_path)
-        logger.info("Socket file removed")
-      except OSError as e:
-        logger.error(f"Error removing socket file: {e}")
-
-    logger.info("DabMusicService stopped (end finally block)")
+      await context.shutdown_ipc()
+    except Exception as e:
+      logger.error(f"Error during IPC shutdown: {e}")
+    logger.info("DabMusicService stopped")
 
 
 # --- Server Initialization ---
@@ -448,20 +463,16 @@ async def play_album(
   """Play an entire album by its ID, or add it to the queue."""
   api_client = ctx.request_context.lifespan_context.api_client
   album = await api_client.get_album(album_id)
+  
   if not album or not album.tracks:
     return OperationResult.error(
-      f"Could not find tracks for album {album_id}", album_id=album_id
+      f"Could not find tracks for album {album_id}",
+      album_id=album_id,
     )
 
   track_ids = [track.id for track in album.tracks]
-  if not track_ids:
-    return OperationResult.error(
-      f"Could not get track IDs for any tracks in album {album_id}",
-      album_id=album_id,
-      album_title=album.title,
-    )
-
   mode = "append" if add_to_queue else "replace"
+  
   await ctx.info(f"Found {len(track_ids)} tracks for album '{album.title}'.")
   await _play_track_ids(ctx, track_ids, mode=mode)
 
@@ -533,6 +544,7 @@ async def play_with_query(
   elif best_type == "album":
     await ctx.info(f"Playing album: {best_result.title} by {best_result.artist}")
     album = await api_client.get_album(best_result.id)
+    
     if not album or not album.tracks:
       return OperationResult.error(
         f"Could not fetch album details for {best_result.id}",
@@ -541,13 +553,9 @@ async def play_with_query(
       )
 
     track_ids = [track.id for track in album.tracks]
-    if not track_ids:
-      return OperationResult.error(
-        "Could not get track IDs for album tracks", query=query, album_id=best_result.id
-      )
-
-    await ctx.info(f"Found {len(track_ids)} tracks in album. Starting playback.")
+    await ctx.info(f"Found {len(track_ids)} tracks in album.")
     await _play_track_ids(ctx, track_ids, mode=mode)
+    
     message = f"Album '{best_result.title}' by {best_result.artist} {'added to queue' if add_to_queue else 'started playing'} ({len(track_ids)} tracks)"
     return OperationResult.success(
       message,
@@ -852,6 +860,20 @@ async def play_from_playlist(
     )
   else:
     return OperationResult.error(f"Failed to play track at index {index}", index=index)
+
+
+@mcp.tool()
+@with_error_handling
+async def graceful_shutdown(ctx: Context[None, AppContext]) -> OperationResult:
+  """Gracefully shutdown the mpv process and IPC connections."""
+  app_context = ctx.request_context.lifespan_context
+  
+  try:
+    await ctx.info("Initiating graceful shutdown of mpv and IPC connections...")
+    await app_context.shutdown_ipc()
+    return OperationResult.success("Graceful shutdown completed successfully")
+  except Exception as e:
+    return OperationResult.error(f"Error during graceful shutdown: {str(e)}")
 
 
 # --- Main Execution ---

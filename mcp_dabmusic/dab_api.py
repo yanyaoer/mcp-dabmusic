@@ -138,17 +138,38 @@ class DabApiClient:
         return SearchResponse()
 
   async def get_album(self, album_id: str) -> Optional[Album]:
-    """Fetches an album and its tracks using the /album/{id} endpoint."""
-    endpoint = f"/album/{album_id}"
+    """Fetches an album and its tracks using the /album?albumId={id} endpoint."""
+    endpoint = f"/album?albumId={album_id}"
     async with httpx.AsyncClient() as client:
       try:
         response = await client.get(f"{self.base_url}{endpoint}", headers=self.headers)
         response.raise_for_status()
-        # The response is {"album": {...}}
         album_data = response.json().get("album")
-        if album_data:
-          return Album(**album_data)
-        return None
+        if not album_data:
+          return None
+
+        # Process tracks - convert IDs to strings
+        tracks = []
+        for track in album_data.get("tracks", []):
+          track_copy = track.copy()
+          track_copy.update({
+            "id": str(track["id"]),
+            "artistId": str(track["artistId"]),
+            "albumId": str(track["albumId"]),
+            "type": "track"
+          })
+          tracks.append(Track(**track_copy))
+
+        # Build album with processed tracks
+        return Album(
+          id=str(album_data["id"]),
+          title=album_data["title"],
+          artist=album_data["artist"],
+          cover=album_data.get("cover"),
+          track_count=album_data.get("trackCount"),
+          tracks=tracks,
+          type="album"
+        )
       except Exception as e:
         print(f"An error occurred while fetching album {album_id}: {e}")
         return None
