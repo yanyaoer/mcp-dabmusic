@@ -24,36 +24,37 @@ from mcp_dabmusic.dab_api import DabApiClient
 # --- Logging Configuration ---
 logger = logging.getLogger(__name__)
 
+
 def setup_logging(log_level: str = "INFO", log_file: str = "mcp_dabmusic.log"):
   """Setup logging configuration with configurable level and file."""
   level = getattr(logging, log_level.upper(), logging.INFO)
-  
+
   # Create formatter
-  formatter = logging.Formatter(
-    '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-  )
-  
+  formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
   # Configure root logger
   root_logger = logging.getLogger()
   root_logger.setLevel(level)
-  
+
   # Clear existing handlers
   root_logger.handlers.clear()
-  
+
   # Console handler
   console_handler = logging.StreamHandler()
   console_handler.setFormatter(formatter)
   root_logger.addHandler(console_handler)
-  
+
   # File handler
   file_handler = logging.FileHandler(log_file)
   file_handler.setFormatter(formatter)
   root_logger.addHandler(file_handler)
 
+
 # Initialize logging with environment variable support
 log_level = os.getenv("LOG_LEVEL", "INFO")
 log_file = os.getenv("LOG_FILE", "mcp_dabmusic.log")
 setup_logging(log_level, log_file)
+
 
 # --- Pydantic Models for Tool Output ---
 class SearchResultItem(BaseModel):
@@ -330,7 +331,7 @@ async def send_mpv_command(
   message = json.dumps(cmd_payload) + "\n"
 
   logger.debug(f"Sending mpv command: {command} (id: {request_id})")
-  
+
   try:
     writer.write(message.encode("utf-8"))
     await writer.drain()
@@ -358,7 +359,7 @@ async def search(
   ctx: Context[None, AppContext], query: str, type: str
 ) -> List[SearchResultItem]:
   """Search for tracks, albums, or artists.
-  
+
   LLM should preprocess the query to extract specific artist/album/track information:
   - Artist names should be cleaned and standardized
   - Album titles should be extracted from context
@@ -448,20 +449,30 @@ async def play_album(
   api_client = ctx.request_context.lifespan_context.api_client
   album = await api_client.get_album(album_id)
   if not album or not album.tracks:
-    return OperationResult.error(f"Could not find tracks for album {album_id}", album_id=album_id)
+    return OperationResult.error(
+      f"Could not find tracks for album {album_id}", album_id=album_id
+    )
 
   track_ids = [track.id for track in album.tracks]
   if not track_ids:
-    return OperationResult.error(f"Could not get track IDs for any tracks in album {album_id}", 
-                                album_id=album_id, album_title=album.title)
+    return OperationResult.error(
+      f"Could not get track IDs for any tracks in album {album_id}",
+      album_id=album_id,
+      album_title=album.title,
+    )
 
   mode = "append" if add_to_queue else "replace"
   await ctx.info(f"Found {len(track_ids)} tracks for album '{album.title}'.")
   await _play_track_ids(ctx, track_ids, mode=mode)
 
   message = f"Album '{album.title}' {'added to queue' if add_to_queue else 'started playing'} ({len(track_ids)} tracks)"
-  return OperationResult.success(message, album_id=album_id, album_title=album.title, 
-                                track_count=len(track_ids), mode=mode)
+  return OperationResult.success(
+    message,
+    album_id=album_id,
+    album_title=album.title,
+    track_count=len(track_ids),
+    mode=mode,
+  )
 
 
 @mcp.tool()
@@ -470,7 +481,7 @@ async def play_with_query(
   ctx: Context[None, AppContext], query: str, add_to_queue: bool = False
 ) -> OperationResult:
   """Intelligently search and play music, or add it to the queue.
-  
+
   LLM should preprocess the query to optimize music discovery:
   - Parse and separate artist, album, and track names from natural language
   - Handle phrases like "play X by Y", "album Z from artist A", "song B"
@@ -478,14 +489,14 @@ async def play_with_query(
   - Extract album information from context clues
   - Consider synonyms and common abbreviations
   - Clean up punctuation and formatting inconsistencies
-  
+
   The function uses intelligent search strategy based on query keywords to find
   the most relevant results across tracks, albums, and artists.
   """
   api_client = ctx.request_context.lifespan_context.api_client
   search_order = get_search_strategy(query)
   await ctx.info(f"Searching for '{query}' with strategy: {' -> '.join(search_order)}")
-  
+
   best_result = None
   best_type = None
   for search_type in search_order:
@@ -497,9 +508,11 @@ async def play_with_query(
         f"Found {search_type}: {getattr(best_result, 'title', getattr(best_result, 'name', 'Unknown'))}"
       )
       break
-  
+
   if not best_result:
-    return OperationResult.error(f"No results found for '{query}'", query=query, search_order=search_order)
+    return OperationResult.error(
+      f"No results found for '{query}'", query=query, search_order=search_order
+    )
 
   mode = "append" if add_to_queue else "replace"
 
@@ -507,47 +520,81 @@ async def play_with_query(
     await ctx.info(f"Playing track: {best_result.title} by {best_result.artist}")
     await _play_track_ids(ctx, [best_result.id], mode=mode)
     message = f"Track '{best_result.title}' by {best_result.artist} {'added to queue' if add_to_queue else 'started playing'}"
-    return OperationResult.success(message, query=query, result_type="track", 
-                                  track_id=best_result.id, title=best_result.title, 
-                                  artist=best_result.artist, mode=mode)
-    
+    return OperationResult.success(
+      message,
+      query=query,
+      result_type="track",
+      track_id=best_result.id,
+      title=best_result.title,
+      artist=best_result.artist,
+      mode=mode,
+    )
+
   elif best_type == "album":
     await ctx.info(f"Playing album: {best_result.title} by {best_result.artist}")
     album = await api_client.get_album(best_result.id)
     if not album or not album.tracks:
-      return OperationResult.error(f"Could not fetch album details for {best_result.id}", 
-                                  query=query, album_id=best_result.id)
-    
+      return OperationResult.error(
+        f"Could not fetch album details for {best_result.id}",
+        query=query,
+        album_id=best_result.id,
+      )
+
     track_ids = [track.id for track in album.tracks]
     if not track_ids:
-      return OperationResult.error("Could not get track IDs for album tracks", 
-                                  query=query, album_id=best_result.id)
-    
+      return OperationResult.error(
+        "Could not get track IDs for album tracks", query=query, album_id=best_result.id
+      )
+
     await ctx.info(f"Found {len(track_ids)} tracks in album. Starting playback.")
     await _play_track_ids(ctx, track_ids, mode=mode)
     message = f"Album '{best_result.title}' by {best_result.artist} {'added to queue' if add_to_queue else 'started playing'} ({len(track_ids)} tracks)"
-    return OperationResult.success(message, query=query, result_type="album", 
-                                  album_id=best_result.id, title=best_result.title, 
-                                  artist=best_result.artist, track_count=len(track_ids), mode=mode)
-    
+    return OperationResult.success(
+      message,
+      query=query,
+      result_type="album",
+      album_id=best_result.id,
+      title=best_result.title,
+      artist=best_result.artist,
+      track_count=len(track_ids),
+      mode=mode,
+    )
+
   elif best_type == "artist":
     await ctx.info(f"Playing top tracks for artist: {best_result.name}")
     track_search = await api_client.search(best_result.name, "track")
     if not track_search.results:
-      return OperationResult.error(f"Could not find tracks for artist {best_result.name}", 
-                                  query=query, artist_name=best_result.name)
-    
-    track_ids = [track.id for track in track_search.results[:10] 
-                if best_result.name.lower() in track.artist.lower()]
+      return OperationResult.error(
+        f"Could not find tracks for artist {best_result.name}",
+        query=query,
+        artist_name=best_result.name,
+      )
+
+    track_ids = [
+      track.id
+      for track in track_search.results[:10]
+      if best_result.name.lower() in track.artist.lower()
+    ]
     if not track_ids:
-      return OperationResult.error(f"Could not get track IDs for any tracks by {best_result.name}", 
-                                  query=query, artist_name=best_result.name)
-    
-    await ctx.info(f"Found {len(track_ids)} tracks for {best_result.name}. Starting playback.")
+      return OperationResult.error(
+        f"Could not get track IDs for any tracks by {best_result.name}",
+        query=query,
+        artist_name=best_result.name,
+      )
+
+    await ctx.info(
+      f"Found {len(track_ids)} tracks for {best_result.name}. Starting playback."
+    )
     await _play_track_ids(ctx, track_ids, mode=mode)
     message = f"Top tracks for artist '{best_result.name}' {'added to queue' if add_to_queue else 'started playing'} ({len(track_ids)} tracks)"
-    return OperationResult.success(message, query=query, result_type="artist", 
-                                  artist_name=best_result.name, track_count=len(track_ids), mode=mode)
+    return OperationResult.success(
+      message,
+      query=query,
+      result_type="artist",
+      artist_name=best_result.name,
+      track_count=len(track_ids),
+      mode=mode,
+    )
 
 
 # --- Playback and Playlist Tools ---
@@ -748,14 +795,20 @@ async def remove_from_playlist(
   """Remove a track from the playlist by its index or 'current'."""
   # The command requires an integer or "current", so we validate.
   if index.lower() != "current" and not index.isdigit():
-    return OperationResult.error("Index must be a number or the word 'current'", provided_index=index)
+    return OperationResult.error(
+      "Index must be a number or the word 'current'", provided_index=index
+    )
 
   result = await send_mpv_command(ctx, ["playlist-remove", index])
   if result:
     await ctx.info(f"Removed track at index {index} from playlist.")
-    return OperationResult.success(f"Removed track at index {index} from playlist", index=index)
+    return OperationResult.success(
+      f"Removed track at index {index} from playlist", index=index
+    )
   else:
-    return OperationResult.error(f"Failed to remove track at index {index}", index=index)
+    return OperationResult.error(
+      f"Failed to remove track at index {index}", index=index
+    )
 
 
 @mcp.tool()
@@ -767,11 +820,17 @@ async def move_in_playlist(
   result = await send_mpv_command(ctx, ["playlist-move", from_index, to_index])
   if result:
     await ctx.info(f"Moved track from index {from_index} to {to_index}.")
-    return OperationResult.success(f"Moved track from index {from_index} to {to_index}", 
-                                  from_index=from_index, to_index=to_index)
+    return OperationResult.success(
+      f"Moved track from index {from_index} to {to_index}",
+      from_index=from_index,
+      to_index=to_index,
+    )
   else:
-    return OperationResult.error(f"Failed to move track from {from_index} to {to_index}", 
-                                from_index=from_index, to_index=to_index)
+    return OperationResult.error(
+      f"Failed to move track from {from_index} to {to_index}",
+      from_index=from_index,
+      to_index=to_index,
+    )
 
 
 @mcp.tool()
@@ -781,12 +840,16 @@ async def play_from_playlist(
 ) -> OperationResult:
   """Play a track from the playlist by its index or 'current'/'none'."""
   if index.lower() not in ["current", "none"] and not index.isdigit():
-    return OperationResult.error("Index must be a number or 'current' or 'none'", provided_index=index)
+    return OperationResult.error(
+      "Index must be a number or 'current' or 'none'", provided_index=index
+    )
 
   result = await send_mpv_command(ctx, ["playlist-play-index", index])
   if result:
     await ctx.info(f"Playing track at index {index} from playlist.")
-    return OperationResult.success(f"Playing track at index {index} from playlist", index=index)
+    return OperationResult.success(
+      f"Playing track at index {index} from playlist", index=index
+    )
   else:
     return OperationResult.error(f"Failed to play track at index {index}", index=index)
 

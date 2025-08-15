@@ -10,14 +10,21 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ![](assets/2025-08-14-16-59-56.png)
 
 ## Development Commands
+use `uv` for develop management, such as package install, testing, code formatting
 
 ### Installation and Setup
 ```bash
 # Install in development mode
 pip install -e .
 
+# Install with test dependencies
+pip install -e .[test]
+
 # Install using uv (preferred)
 uv install
+
+# Install with test dependencies using uv
+uv install --extra test
 ```
 
 ### Running the Service
@@ -129,12 +136,53 @@ The `@with_error_handling` decorator wraps tool functions to:
 
 ## Testing Approach
 
-### Test Files
-- `test_api_client.py`: DAB API client functionality
-- `test_mcp_cli.py`: MCP tool integration testing
+### Comprehensive Test Suite
+The project includes a full test suite with multiple categories:
 
-### Manual Testing
+#### Test Structure
+```
+tests/
+├── test_api_client_comprehensive.py     # DAB API client unit tests
+├── test_mcp_tools_comprehensive.py      # MCP tools integration tests
+├── test_error_handling.py               # Error handling and edge cases
+├── test_playlist_management.py          # Playlist management tests
+├── test_api_client_legacy.py            # Legacy API client test (moved from root)
+├── test_mcp_cli_legacy.py              # Legacy MCP CLI test (moved from root)
+├── conftest.py                          # Pytest configuration and fixtures
+└── run_all_tests.py                     # Comprehensive test runner
+```
+
+#### Running Tests
+```bash
+# Run all tests (recommended)
+python tests/run_all_tests.py
+
+# Run with pytest
+pytest
+
+# Run specific test categories
+pytest -m unit          # Unit tests only
+pytest -m integration   # Integration tests only
+
+# Run individual test files
+python tests/test_api_client_comprehensive.py
+
+# Run legacy tests
+python tests/test_api_client_legacy.py
+python tests/test_mcp_cli_legacy.py
+```
+
+#### Test Configuration
+- All test configuration is in `pyproject.toml` under `[tool.pytest.ini_options]`
+- Test dependencies defined in `[project.optional-dependencies.test]`
+- Supports async testing with proper fixtures and mocking
+
+#### Legacy Test Files
+- `tests/test_api_client_legacy.py`: Basic DAB API client functionality (moved from root)
+- `tests/test_mcp_cli_legacy.py`: Basic MCP tool integration testing (moved from root)
+
+#### Manual Testing
 Use environment variables to test specific queries:
 ```bash
-env query="artist name" uv run test_mcp_cli.py
+env query="artist name" python tests/test_mcp_cli_legacy.py
 ```

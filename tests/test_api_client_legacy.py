@@ -1,4 +1,15 @@
+"""
+Legacy API client test - basic functionality testing.
+For comprehensive testing, see test_api_client_comprehensive.py
+"""
 import asyncio
+import sys
+from pathlib import Path
+
+# Add project root to path for imports
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
+
 from mcp_dabmusic.dab_api import DabApiClient
 
 async def test_api_client():

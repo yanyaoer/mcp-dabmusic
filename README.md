@@ -13,7 +13,17 @@ This service exposes tools to search for artists, albums, and songs, and can pla
 3.  Install the project dependencies from the root directory of the project:
 
     ```bash
+    # Basic installation
     pip install -e .
+    
+    # Install with test dependencies
+    pip install -e .[test]
+    
+    # Using uv (recommended)
+    uv install
+    
+    # Using uv with test dependencies
+    uv install --extra test
     ```
 
 ## Usage
@@ -42,11 +52,36 @@ Make sure `mpv` is installed on your system and accessible in your system's PATH
 - **Playback controls**: `pause()`, `resume()`, `stop()`, `seek()`, etc.
 - **Playlist management**: `get_playlist()`, `next_track()`, `previous_track()`, `shuffle_playlist()`, etc.
 
+## Testing
+
+The project includes a comprehensive test suite covering all functionality:
+
+### Running Tests
 
 ```bash
-env query="lana del ray" uv run test_mcp_cli.py
+# Run all tests (recommended)
+python tests/run_all_tests.py
+
+# Run with pytest
+pytest
+
+# Run specific test categories
+pytest -m unit          # Unit tests only
+pytest -m integration   # Integration tests only
+
+# Manual testing with environment query
+env query="lana del ray" python tests/test_mcp_cli_legacy.py
 ```
 
-reference:
+### Test Structure
+
+- **Unit Tests**: API client, error handling, core logic
+- **Integration Tests**: MCP tools, playlist management  
+- **Test Configuration**: Centralized in `pyproject.toml`
+- **Coverage**: 20+ MCP tools, all error scenarios, edge cases
+
+For detailed testing information, see [TESTING.md](TESTING.md).
+
+## References
 - https://github.com/bradfitz/mcp
 - https://mpv.io/manual/master/#playlist-manipulation

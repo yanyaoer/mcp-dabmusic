@@ -1,6 +1,16 @@
+"""
+Legacy MCP CLI test - basic integration testing.
+For comprehensive testing, see test_mcp_tools_comprehensive.py
+"""
 import asyncio
 import os
 import json
+import sys
+from pathlib import Path
+
+# Add project root to path for imports
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -8,7 +18,7 @@ from mcp.client.stdio import stdio_client
 
 async def client():
   server_params = StdioServerParameters(
-    command="uv", args=["run", "mcp-dabmusic", "--player", "mpv"], env=os.environ
+    command="uv", args=["run", "mcp-dabmusic"], env=os.environ
   )
   async with stdio_client(server_params) as (read, write):
     async with ClientSession(read, write) as session:
