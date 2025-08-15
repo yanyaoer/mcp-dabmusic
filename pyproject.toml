@@ -1,11 +1,24 @@
 [project]
 name = "mcp-dabmusic"
 version = "0.1.0"
-description = "MCP service for playing music from a DAB-like API, inspired by dabcli."
+description = "MCP service for playing music from a DAB-like API with local mpv player integration"
 authors = [{name = "yanyaoer"}]
 license = "MIT"
 readme = "README.md"
-keywords = ["mcp", "music", "cli", "player"]
+keywords = ["mcp", "music", "player", "dab", "mpv", "api", "streaming"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers", 
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11", 
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Players",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Communications",
+]
 requires-python = ">=3.10"
 dependencies = [
   "mcp>=1.12.0",
@@ -13,11 +26,24 @@ dependencies = [
   "pydantic",
 ]
 
+[project.urls]
+Homepage = "https://github.com/yanyaoer/mcp-dabmusic"
+Repository = "https://github.com/yanyaoer/mcp-dabmusic"
+Documentation = "https://github.com/yanyaoer/mcp-dabmusic/blob/main/README.md"
+"Bug Tracker" = "https://github.com/yanyaoer/mcp-dabmusic/issues"
+
 [project.scripts]
 mcp-dabmusic = "mcp_dabmusic.main:main"
 
+[build-system]
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [tool.setuptools.packages.find]
 include = ["mcp_dabmusic*"]
+
+[tool.setuptools.package-data]
+mcp_dabmusic = ["py.typed"]
 
 [project.optional-dependencies]
 test = [
@@ -27,8 +53,10 @@ test = [
 ]
 dev = [
     "ruff>=0.1.0",
-    "mypy>=1.0.0",
+    "mypy>=1.0.0", 
     "pre-commit>=3.0.0",
+    "build>=0.10.0",
+    "twine>=4.0.0",
 ]
 
 [tool.pytest.ini_options]
